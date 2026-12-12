@@ -3,121 +3,193 @@ import glob
 import time
 import struct
 import numpy as np
-from pythonosc import udp_client
+from pythonosc.udp_client import SimpleUDPClient
+from config import Config
+
 
 class UnrealCommunicationAPI:
-    def __init__(self, bin_dir, osc_ip="100.82.247.96", osc_port=7000):
+    def __init__(
+        self,
+        bin_dir: str = Config.BIN_DIR,
+        osc_ip: str = Config.OSC_IP,
+        osc_port: int = Config.OSC_PORT,
+        osc_address: str = Config.OSC_ADDRESS,
+    ):
         self.bin_dir = bin_dir
-        self.osc_client = udp_client.SimpleUDPClient(osc_ip, osc_port)
-        self.state_dim = 62  # 전체 상태 차원 (Step, Done, Reward 제외한 센서/관측 62차원)
-        self.packet_size = 248  # 62 float * 4 bytes = 248 bytes
-        self.last_processed_file = None
-        self.last_fsize = 0
-        self.episode_start_time = None
-        self.engine_started = False
-        self.backspace_hold_until = 0.0
+        self.osc_address = osc_address
+        self.client = SimpleUDPClient(osc_ip, osc_port)
 
         os.makedirs(self.bin_dir, exist_ok=True)
 
-    def clear_old_bins(self):
-        """서버 시작 시 남아있는 잔여 .bin 파일 정리"""
-        old_files = glob.glob(os.path.join(self.bin_dir, "*.bin"))
-        for f in old_files:
+        # 보상 차분(Delta) 계산용 상태 추적 변수
+        self.prev_raw_reward = None
+        self.prev_step = None
+        self.reset_flag = True  # 첫 스텝 또는 에피소드 종료 직후 True
+
+    def clear_bin_files(self):
+        """시작 또는 에피소드 리셋 시 잔여 .bin 패킷 정리"""
+        for file_path in glob.glob(os.path.join(self.bin_dir, "*.bin")):
             try:
-                os.remove(f)
-            except Exception:
+                os.remove(file_path)
+            except OSError:
                 pass
 
-    def reset_file_pointer(self):
-        """에피소드 종료 시 타이머 및 상태 초기화"""
-        self.episode_start_time = None
-        self.engine_started = False
-        self.backspace_hold_until = 0.0
-        self.last_processed_file = None
-        self.last_fsize = 0
+    def reset_episode_tracker(self):
+        """에피소드 시작/리셋 시 보상 차분 기준점 초기화"""
+        self.reset_flag = True
+        self.prev_step = None
 
-    def read_next_state(self, timeout=0.05):
+    def send_action(
+        self,
+        action: np.ndarray,
+        ignite: bool = False,
+        reset: bool = False,
+        lock_attitude: bool = False,
+    ):
         """
-        언리얼 엔진의 최신 .bin 파일을 찾아 최신 62차원 상태를 읽어옴.
-        반환: state, reward, done, is_valid
+        8차원 액션을 UE5 OSC 서버(7000번 포트)로 전송
+        action 순서: [Move Up, Move Right, Move Forward, Input Roll, Pitch, Yaw, Pressing 1, Is Pressing Backspace]
         """
-        start_wait = time.time()
-        while time.time() - start_wait < timeout:
+        action_arr = np.clip(np.asarray(action[: Config.ACTION_DIM], dtype=np.float32), -1.0, 1.0)
+        action_list = [float(x) for x in action_arr]
+
+        # 0. 자세 회전축(Roll, Pitch, Yaw) 잠금 — 3축(Up, Right, Fwd) 집중 학습 시 기수 이탈 방지
+        if lock_attitude:
+            action_list[3] = 0.0
+            action_list[4] = 0.0
+            action_list[5] = 0.0
+
+        # 1. 엔진 시동 (Index 6: Pressing 1) 잠금 — 오직 ignite=True일 때만 허용
+        action_list[6] = 1.0 if ignite else 0.0
+
+        # 2. 강제 리셋 (Index 7: Backspace) 잠금 — 오직 reset=True일 때만 허용
+        action_list[7] = 1.0 if reset else 0.0
+
+        self.client.send_message(self.osc_address, action_list)
+
+    def send_ignition(self, throttle_up: float = 0.5):
+        """시동(Pressing 1 = 1.0) 및 초기 상승 액션 전송"""
+        ignition_action = np.zeros(Config.ACTION_DIM, dtype=np.float32)
+        ignition_action[0] = float(throttle_up)
+        self.send_action(ignition_action, ignite=True, reset=False)
+
+    def send_reset_key(self):
+        """백스페이스(Index 7) 강제 리셋 신호 전송"""
+        self.send_action(np.zeros(Config.ACTION_DIM, dtype=np.float32), ignite=False, reset=True)
+
+    @staticmethod
+    def _normalize_state(raw_state: np.ndarray) -> np.ndarray:
+        """59차원 상태 벡터를 물리 단위에 맞게 채널별 정규화"""
+        raw_state = np.nan_to_num(raw_state, nan=0.0, posinf=40000.0, neginf=-40000.0)
+        state = np.zeros(Config.STATE_DIM, dtype=np.float32)
+
+        # 0~4: 맵 경계 거리 (원본 최대 ~75,000 cm)
+        state[0:5] = np.clip(raw_state[0:5] / 80000.0, -1.0, 1.0)
+        # 5~7: 3축 속도 Vx, Vy, Vz (원본 최대 ~3,750 cm/s)
+        state[5:8] = np.clip(raw_state[5:8] / 4000.0, -1.0, 1.0)
+        # 8~10: 기체 자세 각도 Roll, Pitch, Yaw (-180 ~ +180 deg)
+        state[8:11] = np.clip(raw_state[8:11] / 180.0, -1.0, 1.0)
+        # 11: 고도/근거리 센서 (원본 최대 5,000 cm)
+        state[11] = np.clip(raw_state[11] / 5000.0, -1.0, 1.0)
+        # 12: 목표물 잔여 거리 (원본 최대 ~105,500 cm)
+        state[12] = np.clip(raw_state[12] / 110000.0, -1.0, 1.0)
+        # 13~14: 목표물 상대 오프셋 (원본 ±20,000 cm)
+        state[13:15] = np.clip(raw_state[13:15] / 20000.0, -1.0, 1.0)
+        # 15~34: 이미 정규화된 방향/플래그(15~18) 및 예비 채널(19~34)
+        state[15:35] = np.clip(raw_state[15:35], -1.0, 1.0)
+        # 35~58: 24방향 장애물 근접도 (150m 이상=0.0 안전, 가까울수록 1.0 위험)
+        state[35:59] = 1.0 - np.clip(raw_state[35:59] / 15000.0, 0.0, 1.0)
+
+        return state
+
+    def read_next_state(self, timeout: float = Config.READ_TIMEOUT):
+        """
+        최신 .bin 파일(248 bytes = 62 floats)을 읽어 정규화 후 삭제.
+        반환값: (state[59], scaled_reward(float), done(bool), info(dict))
+        """
+        expected_bytes = Config.PACKET_FLOATS * 4
+        start_time = time.time()
+
+        while True:
+            if timeout is not None and (time.time() - start_time) > timeout:
+                raise TimeoutError(
+                    f"[Timeout] {timeout}초 동안 UE5 .bin 패킷이 수신되지 않았습니다: {self.bin_dir}"
+                )
+
             bin_files = glob.glob(os.path.join(self.bin_dir, "*.bin"))
             if not bin_files:
-                time.sleep(0.005)
+                time.sleep(Config.POLL_INTERVAL)
                 continue
 
-            latest_file = max(bin_files, key=os.path.getmtime)
-            fsize = os.path.getsize(latest_file)
+            # 가장 최근 생성된 파일 선택 및 이전 잔여 파일 정리
+            bin_files.sort(key=os.path.getmtime)
+            latest_file = bin_files[-1]
+            for stale_file in bin_files[:-1]:
+                try:
+                    os.remove(stale_file)
+                except OSError:
+                    pass
 
-            if fsize < self.packet_size:
-                time.sleep(0.005)
-                continue
+            try:
+                if os.path.getsize(latest_file) != expected_bytes:
+                    time.sleep(0.001)
+                    continue
 
-            # 파일 크기에 변화가 있거나 새로운 파일인 경우 처리
-            if latest_file != self.last_processed_file or fsize > self.last_fsize:
                 with open(latest_file, "rb") as f:
-                    f.seek(fsize - self.packet_size)
-                    data = f.read(self.packet_size)
+                    data = f.read(expected_bytes)
 
-                if len(data) == self.packet_size:
-                    # 62개의 float 언팩
-                    state_tuple = struct.unpack('<62f', data)
-                    raw_data = np.array(state_tuple, dtype=np.float32)
+                if len(data) != expected_bytes:
+                    continue
 
-                    # 상태 정규화: 1000.0 나누기 및 [-1.0, 1.0] 클리핑
-                    state = np.clip(raw_data / 1000.0, -1.0, 1.0)
-                    
-                    # 더미 보상 및 done 설정 (필요시 패킷 헤더/포맷에 맞춰 분리 가능)
-                    reward = 0.1 
-                    done = False
+                os.remove(latest_file)
+            except (OSError, PermissionError):
+                time.sleep(0.001)
+                continue
 
-                    self.last_processed_file = latest_file
-                    self.last_fsize = fsize
+            raw = struct.unpack(f"<{Config.PACKET_FLOATS}f", data)
 
-                    if self.episode_start_time is None:
-                        self.episode_start_time = time.time()
+            current_step = int(round(raw[0]))
+            done_code = int(round(raw[1]))
+            raw_reward = float(raw[2])
 
-                    return state, reward, done, True
+            # 1. 상태 벡터 추출 및 채널별 맞춤 정규화
+            raw_state = np.asarray(raw[3 : 3 + Config.STATE_DIM], dtype=np.float32)
+            state = self._normalize_state(raw_state)
 
-            time.sleep(0.005)
+            # 2. 누적 보상 -> 순수 스텝 보상(Delta) 변환
+            if self.reset_flag or self.prev_raw_reward is None:
+                step_reward = 0.0
+                self.reset_flag = False
+            elif self.prev_step is not None and current_step < self.prev_step:
+                step_reward = 0.0
+            else:
+                step_reward = raw_reward - self.prev_raw_reward
 
-        return np.zeros(self.state_dim, dtype=np.float32), 0.0, False, False
+            self.prev_raw_reward = raw_reward
+            self.prev_step = current_step
 
-    def send_action(self, raw_action, done=False):
-        """
-        8차원 액션을 언리얼 엔진 OSC 규격에 맞게 변환하여 발신
-        """
-        processed_action = np.zeros(8, dtype=np.float32)
+            # 3. 종료 판정: UE5 Done State(1~3) 또는 대형 충돌/성공 보상 스파이크 감지
+            is_crash_spike = step_reward <= -Config.DONE_REWARD_THRESHOLD
+            is_success_spike = step_reward >= Config.DONE_REWARD_THRESHOLD
+            done = (done_code in (1, 2, 3)) or is_crash_spike or is_success_spike
+            success = (done_code == 1) or is_success_spike
 
-        # 1~4: Move Up, Right, Forward, Input Roll (-1, 0, 1)
-        processed_action[0] = np.round(float(raw_action[0]))
-        processed_action[1] = np.round(float(raw_action[1]))
-        processed_action[2] = 1.0 if raw_action[2] > 0.0 else np.round(float(raw_action[2]))
-        processed_action[3] = np.round(float(raw_action[3]))
+            if done:
+                self.reset_flag = True
 
-        # 5~6: Input Look Up, Input Turn (-1.0 ~ 1.0)
-        processed_action[4] = float(raw_action[4])
-        processed_action[5] = float(raw_action[5])
+            scaled_reward = float(
+                np.clip(
+                    step_reward * Config.REWARD_SCALE,
+                    -Config.MAX_STEP_REWARD_CLIP,
+                    Config.MAX_STEP_REWARD_CLIP,
+                )
+            )
 
-        # 7: Pressing_I (엔진 시동: 1.6초 후 1회 트리거)
-        current_sys_time = time.time()
-        elapsed_time = current_sys_time - self.episode_start_time if self.episode_start_time else 0.0
-        if elapsed_time >= 1.6 and not self.engine_started:
-            processed_action[6] = 1.0
-            self.engine_started = True
-        else:
-            processed_action[6] = 0.0
-
-        # 8: Is_Pressing_Backspace (리트라이 트리거 유지)
-        if raw_action[7] > 0 or done:
-            self.backspace_hold_until = current_sys_time + 2.5
-
-        if current_sys_time <= self.backspace_hold_until:
-            processed_action[7] = 1.0
-        else: 
-            processed_action[7] = 0.0
-
-        action_list = [float(x) for x in processed_action.tolist()]
-        self.osc_client.send_message("/drone/input", action_list)
+            info = {
+                "step": current_step,
+                "done_code": done_code,
+                "raw_reward": raw_reward,
+                "raw_step_reward": step_reward,
+                "success": success,
+            }
+            return state, scaled_reward, done, info
