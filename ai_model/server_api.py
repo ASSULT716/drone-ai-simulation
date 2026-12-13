@@ -100,14 +100,19 @@ class UnrealCommunicationAPI:
         # 35~58: 24방향 장애물 근접도 (150m 이상=0.0 안전, 가까울수록 1.0 위험)
         state[35:59] = 1.0 - np.clip(raw_state[35:59] / 15000.0, 0.0, 1.0)
 
+        # dev 환경과 시범 데이터 간 맵 경계(1, 3) 및 스폰 Yaw(10) 불일치 차단
+        state[1] = 0.0
+        state[3] = 0.0
+        state[10] = 0.0
+
         return state
 
     def read_next_state(self, timeout: float = Config.READ_TIMEOUT):
         """
-        최신 .bin 파일(248 bytes = 62 floats)을 읽어 정규화 후 삭제.
+        최신 .bin 파일(62 floats = 248 bytes 또는 dev 64 floats = 256 bytes)을 읽어 정규화 후 삭제.
         반환값: (state[59], scaled_reward(float), done(bool), info(dict))
         """
-        expected_bytes = Config.PACKET_FLOATS * 4
+        valid_bytes = (Config.PACKET_FLOATS * 4, 256)  # 248B(62f) 구버전 + 256B(64f) dev 호환
         start_time = time.time()
 
         while True:
@@ -131,14 +136,15 @@ class UnrealCommunicationAPI:
                     pass
 
             try:
-                if os.path.getsize(latest_file) != expected_bytes:
+                file_size = os.path.getsize(latest_file)
+                if file_size not in valid_bytes:
                     time.sleep(0.001)
                     continue
 
                 with open(latest_file, "rb") as f:
-                    data = f.read(expected_bytes)
+                    data = f.read(file_size)
 
-                if len(data) != expected_bytes:
+                if len(data) != file_size:
                     continue
 
                 os.remove(latest_file)
@@ -146,17 +152,26 @@ class UnrealCommunicationAPI:
                 time.sleep(0.001)
                 continue
 
-            raw = struct.unpack(f"<{Config.PACKET_FLOATS}f", data)
+            num_floats = file_size // 4
+            raw = struct.unpack(f"<{num_floats}f", data)
 
             current_step = int(round(raw[0]))
             done_code = int(round(raw[1]))
             raw_reward = float(raw[2])
 
-            # 1. 상태 벡터 추출 및 채널별 맞춤 정규화
-            raw_state = np.asarray(raw[3 : 3 + Config.STATE_DIM], dtype=np.float32)
+            # 1. 상태 벡터 추출 (64f 패킷은 [23:25] 2개 추가 필드를 제외하고 라이다 [40:64]를 기존 59D 위치로 정렬)
+            if num_floats == 64:
+                raw_state = np.asarray(
+                    list(raw[3:22]) + [raw[22]] + list(raw[25:40]) + list(raw[40:64]),
+                    dtype=np.float32,
+                )
+            else:
+                raw_state = np.asarray(raw[3 : 3 + Config.STATE_DIM], dtype=np.float32)
+
             state = self._normalize_state(raw_state)
 
             # 2. 누적 보상 -> 순수 스텝 보상(Delta) 변환
+            delta_steps = 0
             if self.reset_flag or self.prev_raw_reward is None:
                 step_reward = 0.0
                 self.reset_flag = False
@@ -164,6 +179,8 @@ class UnrealCommunicationAPI:
                 step_reward = 0.0
             else:
                 step_reward = raw_reward - self.prev_raw_reward
+                if self.prev_step is not None and current_step > self.prev_step:
+                    delta_steps = min(current_step - self.prev_step, 20)
 
             self.prev_raw_reward = raw_reward
             self.prev_step = current_step
@@ -173,6 +190,10 @@ class UnrealCommunicationAPI:
             is_success_spike = step_reward >= Config.DONE_REWARD_THRESHOLD
             done = (done_code in (1, 2, 3)) or is_crash_spike or is_success_spike
             success = (done_code == 1) or is_success_spike
+
+            # 3-1. dev(64f) UE5의 스텝당 -16.0 시간 페널티 상쇄 보정 (종료 스파이크 제외)
+            if num_floats == 64 and not done and delta_steps > 0:
+                step_reward += 16.0 * delta_steps
 
             if done:
                 self.reset_flag = True

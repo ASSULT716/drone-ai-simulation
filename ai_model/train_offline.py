@@ -62,6 +62,9 @@ def main():
 
     bc_optim = torch.optim.Adam(agent.policy.parameters(), lr=3e-4, weight_decay=5e-4)
 
+    train_s[:, [1, 3, 10]] = 0.0
+    val_s[:, [1, 3, 10]] = 0.0
+
     print(
         f"\n🧠 [Phase 1] Weighted BC 시작 (Train: {n_train} | "
         f"Val: {len(val_s)}, Val 회피 스텝: {int(val_dodge_mask.sum().item())})..."# 6)

@@ -53,12 +53,14 @@ class ReplayBuffer:
     def load_npz(self, npz_path: str):
         """오프라인 시범 데이터(.npz) 사전 적재 (보존형 2중 스케일 퍼널 + 근접/대미지 통일)"""
         data = np.load(npz_path)
-        states = data["states"]
+        states = np.asarray(data["states"], dtype=np.float32).copy()
         actions = data["actions"].copy()
         actions[:, 3:] = 0.0
-        next_states = data["next_states"]
-        dones = data["dones"]
-        raw_rewards = data["rewards"]
+        next_states = np.asarray(data["next_states"], dtype=np.float32).copy()
+        states[:, [1, 3, 10]] = 0.0
+        next_states[:, [1, 3, 10]] = 0.0
+        dones = np.asarray(data["dones"], dtype=np.float32)
+        raw_rewards = np.asarray(data["rewards"], dtype=np.float32)
 
         dx0, dy0, dz0 = states[:, 12] * 1100.0, states[:, 13] * 200.0, states[:, 14] * 200.0
         dx1, dy1, dz1 = next_states[:, 12] * 1100.0, next_states[:, 13] * 200.0, next_states[:, 14] * 200.0
